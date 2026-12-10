@@ -1,6 +1,6 @@
 # GraphQL security testing: the attacker gets the map, so your per-resolver checks are the only wall
 
-GraphQL hands the attacker a map of your backend and calls it a developer feature. Introspection, structured queries, alias batching, nested types -- every capability that makes the API pleasant to build with also makes it the most attacker-legible API surface in production today. My position after years of testing both REST and GraphQL estates: GraphQL vulnerabilities are rarely GraphQL-specific bugs; they are the same broken object-level authorization the industry has always had, concentrated into one endpoint where discovery costs a single query. This methodology is about exploiting that concentration systematically -- and about testing the three coupled layers (authorization, batching, cost) with the same tooling, because in GraphQL they break together.
+GraphQL hands the attacker a map of your backend and calls it a developer feature. Introspection, structured queries, alias batching, nested types -- every capability that makes the API pleasant also makes it the most attacker-legible surface in production. My position after years of testing both REST and GraphQL estates: GraphQL vulnerabilities are rarely GraphQL-specific bugs; they are the same broken object-level authorization the industry has always had, concentrated into one endpoint where discovery costs a single query. This methodology is about exploiting that concentration systematically -- and about testing the three coupled layers (authorization, batching, cost) with the same tooling, because in GraphQL they break together.
 
 ## Introspection off is not introspection gone
 
@@ -81,6 +81,34 @@ GraphQL concentrates logging opportunity the same way it concentrates attack sur
 One observation, phrased honestly: on the estates where I found the worst GraphQL outcomes, introspection was off and the schema was still fully reconstructed -- via staging, mobile bundles, and the suggestion oracle -- in under a day. The teams who defended well were not the teams who hid the schema; they were the teams who could answer, per field, which resolver enforced the check, because that answer is the only one the type graph rewards.
 
 GraphQL did not invent broken object-level authorization -- it just handed the attacker the entire schema and a batching engine to enumerate it, which means your per-resolver checks are the only thing between your data and one well-formed query.
+
+## The dialectic: the strongest GraphQL defense, and what beat it
+
+The strongest version of this defense is the modern gateway stack, done completely: introspection off, persisted queries only (APQ, closed registration), per-resolver authorization via a directive-based policy layer, alias caps, per-operation cost budgets, error sanitization (no `Did you mean`), field-level telemetry. Stated at its best, this design closes nearly every class here at once: no arbitrary queries means no novel traversal, alias caps kill batching economics, sanitized errors kill the oracle. The classic playbook has bounced on every estate I tested that ran the full stack. The bypass evolution was patience, not cleverer GraphQL: old operations stay valid as the schema grows, and each new edge ships pre-authorized inside its own new persisted operation. Second bypass: mutation-level business logic, which no gateway control measures -- cost and authz are bounded per field, but withdraw-before-settle ordering lives in the resolver, and the gateway forwards it faithfully. Where the defense holds: reconnaissance denial and availability. Where it does not: authorization and business invariants -- properties of resolvers, and a gateway is not a resolver. The stack raises the attacker's price from a query to a source diff -- worth having, provided nobody concludes it solved authz.
+
+## End-to-end trace: one persisted operation, four hops of debt
+
+Follow one artifact: operation hash `sha256:9f2c...`, registered by the mobile team in sprint 34 -- `query OrderDetail($id: ID!) { order(id: $id) { total shippingAddress { line1 } } }`. Hop 1: the app registers the operation; the gateway stores it; no authz review happens, because registration is a developer workflow. Transition: code to persisted store. Hop 2: sprint 40 adds `order.shippingAddress` as a convenience edge; the persisted operation is unchanged, so the schema change triggers no review either. Transition: schema growth to silent capability growth. Hop 3: attacker pulls the mobile bundle, diffs the operation manifest, extracts the hash, and POSTs it with `{"id": "4418"}` -- a foreign ID. The gateway validates the hash and executes; the order resolver (guarded) passes while the shippingAddress edge (unguarded) resolves another tenant's address. Transition: authorized operation to unauthorized traversal. Hop 4: tenant B's address lands in tenant A's session. Every hop used a feature the defense shipped on purpose; the failure was the missing review at hop 2 -- which is why operation allow-lists decay into edge debt unless review fires on schema diffs too.
+
+## Actor tiers on the same graph
+
+Script kiddie: points a public scanner at the endpoint, runs the default introspection and alias-batch checks, gets blocked, posts the 403s online. Defenders see malformed-query noise -- the tier the gateway stack was built to embarrass. Organized intrusion set: walks the mobile bundle's manifest diff first, probes valid persisted operations with foreign IDs at human pace, stays under the cost ceiling; the only unusual telemetry is a denial histogram spreading across new types. Advanced/resourced actor: touches the production graph only after the changelog shows a new edge, then fires one persisted operation with a foreign ID -- the lowest-signal request in the estate's history, usually the one that works. What each tier predicts: scanner noise, then plausible traffic with a drifting denial histogram, then one request. The middle tier's drift is the reliable detection -- field-level denial counters matter more than any WAF rule here.
+
+## Detection engineering: denial histogram drift
+
+```
+DeviceDiscovery
+| where TimeGenerated > ago(1h)
+| extend field = tostring(parse_json(Properties).field), caller = tostring(parse_json(Properties).caller)
+| summarize denials=dcount(field) by caller
+| where denials > 5
+```
+
+Rendered against a resolver-level authz log that records every authorization failure with the field and caller identity. False-positive budget: legitimate clients hit authorization walls during rollouts -- a new UI querying fields a role never had. I budget one triaged cluster per release; the alternative (thresholds that silence rollouts) also silences the mapping attack that precedes the worst findings. The dcount shape is the point: enumeration is a spread across types, not volume -- eight untouched types in an hour is signal at any traffic level.
+
+## What I would hunt next
+
+Three adjacent surfaces this topic implies that I rarely see on scope. Subscriptions: websocket GraphQL carries its own authorization model, and every subscription field is an edge with the same traversal debt plus a persistent channel -- REST-era testing never covers it. Federation: the graph is composed across services, and ownership of per-edge authz dissolves at the boundary. And the APQ store: enumerate every registered operation, diff against the client bundles in production use, and treat the orphans -- registered but no longer shipped -- a dormant inventory any valid token can execute.
 
 ---
 
