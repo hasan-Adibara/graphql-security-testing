@@ -1,0 +1,22 @@
+# Minimal vulnerable GraphQL fixture for graphql-security-testing.
+# Deliberate flaws: introspection ON at /graphql (simulating a sibling
+# playground), suggestion errors not sanitized, NO per-object authorization on
+# the order edge, no alias cap, no cost limit.
+#
+# One-shot (from this directory):
+#   docker compose up -d          # app on http://localhost:8091/graphql
+#   python ../v5-poc/graphql-security-testing-poc.py
+#   docker compose down -v
+#
+# Then verify the fix: scope the order resolver by tenant (ids 1-4 only) and
+# re-run -- the batch should report 4 leaked, 16 denied by filter, and the
+# [FLAG] line disappears once denials become uniform nulls with no errors.
+
+services:
+  gql:
+    image: python:3.12-slim
+    command: sh -c "pip install --quiet flask graphene==3 && python /app/app.py"
+    volumes:
+      - ./graphql-security-testing-lab-app:/app:ro
+    ports:
+      - "8091:8091"
